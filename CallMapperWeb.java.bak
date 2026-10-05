@@ -1,0 +1,1054 @@
+import java.io.*;
+import java.util.*;
+import java.util.regex.*;
+
+import com.github.javaparser.*;
+import com.github.javaparser.ast.*;
+import com.github.javaparser.ast.body.*;
+import com.github.javaparser.ast.expr.*;
+import com.github.javaparser.ast.stmt.*;
+import com.github.javaparser.ast.visitor.VoidVisitorAdapter;
+
+/**
+ * CallMapperWeb — AST-based Java call-graph visualizer using JavaParser.
+ *
+ * Usage:
+ *   javac -cp javaparser-core-3.25.10.jar CallMapperWeb.java
+ *   java  -cp .;javaparser-core-3.25.10.jar CallMapperWeb [folder]
+ *   (on Linux/Mac use : instead of ;)
+ *
+ * Generates callmap.html + callmap.csv, then opens the HTML in browser.
+ *
+ * Unlike the regex version, this uses a proper AST parser:
+ *  - Overloaded methods distinguished by parameter types
+ *  - Field read vs write detected (assignment vs reference)
+ *  - Lambdas and anonymous classes handled structurally
+ *  - No false positives from comments or string literals
+ */
+public class CallMapperWeb {
+
+    static final Map<String, Set<String>> calls = new TreeMap<String, Set<String>>();
+    static final Map<String, Set<String>> calledBy = new TreeMap<String, Set<String>>();
+    static final Map<String, Set<String>> reads = new TreeMap<String, Set<String>>();
+    static final Map<String, Set<String>> writes = new TreeMap<String, Set<String>>();
+    static final Set<String> fieldNodes = new TreeSet<String>();
+    static final List<String> scannedFiles = new ArrayList<String>();
+    static int fileErrors = 0;
+
+    public static void main(String[] args) throws Exception {
+        File root = args.length > 0 ? new File(args[0]) : new File(".");
+        root = root.getCanonicalFile();
+
+        System.out.println("CallMapperWeb (AST mode — JavaParser)");
+        System.out.println("Scanning: " + root.getPath());
+
+        List<File> javaFiles = new ArrayList<File>();
+        collectJavaFiles(root, javaFiles);
+        Collections.sort(javaFiles, new Comparator<File>() {
+            public int compare(File a, File b) { return a.getPath().compareTo(b.getPath()); }
+        });
+
+        System.out.println("Found " + javaFiles.size() + " .java file(s)");
+
+        ParserConfiguration config = new ParserConfiguration();
+        config.setLanguageLevel(ParserConfiguration.LanguageLevel.JAVA_17);
+
+        for (File f : javaFiles) {
+            try {
+                scanFile(f, root, config);
+            } catch (Exception e) {
+                System.out.println("  SKIP " + rel(root, f) + " (" + e.getMessage() + ")");
+                fileErrors++;
+            }
+        }
+
+        int edgeCount = 0;
+        for (Set<String> v : calls.values()) edgeCount += v.size();
+        Set<String> classSet = new HashSet<String>();
+        for (String m : calls.keySet()) {
+            int dot = m.indexOf('.');
+            if (dot > 0) classSet.add(m.substring(0, dot));
+        }
+
+        System.out.println("Result: " + calls.size() + " methods, "
+            + edgeCount + " call edges, " + fieldNodes.size() + " fields tracked, "
+            + classSet.size() + " classes");
+        if (fileErrors > 0) System.out.println("Skipped " + fileErrors + " file(s) with errors");
+        System.out.println();
+        System.out.println("AST-based parser features:");
+        System.out.println("  + Overloaded methods distinguished by param types");
+        System.out.println("  + Field read vs write detection");
+        System.out.println("  + Lambdas & anonymous classes handled");
+        System.out.println("  + No false positives from comments/strings");
+        System.out.println();
+        System.out.println("Limitation: cross-file type resolution not available");
+        System.out.println("  (obj.method() uses variable name, not resolved type)");
+        System.out.println();
+
+        String projectName = root.getName();
+        if (projectName == null || projectName.length() == 0) projectName = "project";
+
+        File csvOut = new File(root, "callmap.csv");
+        saveCsv(csvOut);
+        System.out.println("CSV:  " + csvOut.getPath());
+
+        File htmlOut = new File(root, "callmap.html");
+        generateHtml(htmlOut, projectName);
+        System.out.println("HTML: " + htmlOut.getPath());
+
+        openBrowser(htmlOut);
+    }
+
+    // ── file helpers ────────────────────────────────────────────────────
+
+    static void collectJavaFiles(File dir, List<File> out) {
+        File[] children = dir.listFiles();
+        if (children == null) return;
+        for (File c : children) {
+            if (c.isDirectory()) collectJavaFiles(c, out);
+            else if (c.getName().endsWith(".java")
+                    && !c.getName().equals("CallMapperWeb.java")) {
+                out.add(c);
+            }
+        }
+    }
+
+    static String rel(File root, File f) {
+        String rp = root.getPath();
+        String fp = f.getPath();
+        if (fp.startsWith(rp)) {
+            String s = fp.substring(rp.length());
+            if (s.startsWith(File.separator)) s = s.substring(1);
+            return s.replace(File.separatorChar, '/');
+        }
+        return fp.replace(File.separatorChar, '/');
+    }
+
+    // ── AST scanner ─────────────────────────────────────────────────────
+
+    static void scanFile(File file, File root, ParserConfiguration config) throws Exception {
+        scannedFiles.add(rel(root, file));
+        JavaParser parser = new JavaParser(config);
+        ParseResult<CompilationUnit> result = parser.parse(file);
+        if (!result.isSuccessful() || !result.getResult().isPresent()) {
+            throw new RuntimeException("parse failed");
+        }
+        CompilationUnit cu = result.getResult().get();
+
+        cu.accept(new ClassScanner(), null);
+    }
+
+    static String paramTypes(NodeList<Parameter> params) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < params.size(); i++) {
+            if (i > 0) sb.append(",");
+            sb.append(params.get(i).getType().asString());
+        }
+        return sb.toString();
+    }
+
+    static String methodSig(String className, String methodName, NodeList<Parameter> params) {
+        return className + "." + methodName + "(" + paramTypes(params) + ")";
+    }
+
+    static void ensureMethod(String sig) {
+        if (!calls.containsKey(sig)) calls.put(sig, new TreeSet<String>());
+        if (!reads.containsKey(sig)) reads.put(sig, new TreeSet<String>());
+        if (!writes.containsKey(sig)) writes.put(sig, new TreeSet<String>());
+    }
+
+    static void addCall(String from, String to) {
+        ensureMethod(from);
+        calls.get(from).add(to);
+        if (!calledBy.containsKey(to)) calledBy.put(to, new TreeSet<String>());
+        calledBy.get(to).add(from);
+    }
+
+    static void addRead(String method, String field) {
+        ensureMethod(method);
+        reads.get(method).add(field);
+        fieldNodes.add(field);
+    }
+
+    static void addWrite(String method, String field) {
+        ensureMethod(method);
+        writes.get(method).add(field);
+        fieldNodes.add(field);
+    }
+
+    // ── visitors ────────────────────────────────────────────────────────
+
+    static class ClassScanner extends VoidVisitorAdapter<Void> {
+        @Override
+        public void visit(ClassOrInterfaceDeclaration cls, Void arg) {
+            scanClass(cls);
+            super.visit(cls, arg);
+        }
+
+        @Override
+        public void visit(EnumDeclaration cls, Void arg) {
+            scanEnum(cls);
+            super.visit(cls, arg);
+        }
+    }
+
+    static void scanClass(ClassOrInterfaceDeclaration cls) {
+        String className = cls.getNameAsString();
+        Set<String> fieldNames = collectFields(cls.getMembers(), className);
+
+        for (MethodDeclaration md : cls.getMethods()) {
+            String sig = methodSig(className, md.getNameAsString(), md.getParameters());
+            ensureMethod(sig);
+            if (md.getBody().isPresent()) {
+                scanBody(md.getBody().get(), sig, className, fieldNames, md.getParameters());
+            }
+        }
+
+        for (ConstructorDeclaration cd : cls.getConstructors()) {
+            String sig = methodSig(className, "<init>", cd.getParameters());
+            ensureMethod(sig);
+            scanBody(cd.getBody(), sig, className, fieldNames, cd.getParameters());
+        }
+
+        for (InitializerDeclaration init : cls.findAll(InitializerDeclaration.class)) {
+            if (init.getParentNode().isPresent() && init.getParentNode().get() == cls) {
+                String sig = className + (init.isStatic() ? ".<clinit>" : ".<init>");
+                ensureMethod(sig);
+                scanBody(init.getBody(), sig, className, fieldNames, null);
+            }
+        }
+    }
+
+    static void scanEnum(EnumDeclaration cls) {
+        String className = cls.getNameAsString();
+        Set<String> fieldNames = collectFields(cls.getMembers(), className);
+
+        for (MethodDeclaration md : cls.getMethods()) {
+            String sig = methodSig(className, md.getNameAsString(), md.getParameters());
+            ensureMethod(sig);
+            if (md.getBody().isPresent()) {
+                scanBody(md.getBody().get(), sig, className, fieldNames, md.getParameters());
+            }
+        }
+
+        for (ConstructorDeclaration cd : cls.getConstructors()) {
+            String sig = methodSig(className, "<init>", cd.getParameters());
+            ensureMethod(sig);
+            scanBody(cd.getBody(), sig, className, fieldNames, cd.getParameters());
+        }
+    }
+
+    static Set<String> collectFields(NodeList<BodyDeclaration<?>> members, String className) {
+        Set<String> fieldNames = new HashSet<String>();
+        for (BodyDeclaration<?> member : members) {
+            if (member instanceof FieldDeclaration) {
+                FieldDeclaration fd = (FieldDeclaration) member;
+                for (VariableDeclarator vd : fd.getVariables()) {
+                    String fname = vd.getNameAsString();
+                    fieldNames.add(fname);
+                    fieldNodes.add(className + "." + fname);
+                }
+            }
+        }
+        return fieldNames;
+    }
+
+    static void scanBody(Node body, String methodSig, String className,
+                         Set<String> fieldNames, NodeList<Parameter> params) {
+        BodyVisitor bv = new BodyVisitor(methodSig, className, fieldNames);
+        if (params != null) {
+            for (Parameter p : params) bv.localVars.add(p.getNameAsString());
+        }
+        body.accept(bv, null);
+    }
+
+    static class BodyVisitor extends VoidVisitorAdapter<Void> {
+        final String methodSig;
+        final String className;
+        final Set<String> fieldNames;
+        final Set<String> localVars = new HashSet<String>();
+
+        BodyVisitor(String methodSig, String className, Set<String> fieldNames) {
+            this.methodSig = methodSig;
+            this.className = className;
+            this.fieldNames = fieldNames;
+        }
+
+        @Override
+        public void visit(VariableDeclarator vd, Void arg) {
+            localVars.add(vd.getNameAsString());
+            super.visit(vd, arg);
+        }
+
+        @Override
+        public void visit(Parameter p, Void arg) {
+            localVars.add(p.getNameAsString());
+            super.visit(p, arg);
+        }
+
+        @Override
+        public void visit(MethodCallExpr mc, Void arg) {
+            String callee;
+            if (mc.getScope().isPresent()) {
+                Expression scope = mc.getScope().get();
+                if (scope instanceof ThisExpr) {
+                    callee = className + "." + mc.getNameAsString();
+                } else if (scope instanceof SuperExpr) {
+                    callee = "super." + mc.getNameAsString();
+                } else if (scope instanceof NameExpr) {
+                    String scopeName = ((NameExpr) scope).getNameAsString();
+                    callee = scopeName + "." + mc.getNameAsString();
+                } else if (scope instanceof FieldAccessExpr) {
+                    callee = ((FieldAccessExpr) scope).getNameAsString() + "." + mc.getNameAsString();
+                } else {
+                    callee = "?." + mc.getNameAsString();
+                }
+            } else {
+                callee = className + "." + mc.getNameAsString();
+            }
+            addCall(methodSig, callee);
+            super.visit(mc, arg);
+        }
+
+        @Override
+        public void visit(ObjectCreationExpr oc, Void arg) {
+            String typeName = oc.getType().getNameAsString();
+            addCall(methodSig, typeName + ".<init>");
+            if (oc.getAnonymousClassBody().isPresent()) {
+                String anonName = className + "$Anon";
+                for (BodyDeclaration<?> bd : oc.getAnonymousClassBody().get()) {
+                    if (bd instanceof MethodDeclaration) {
+                        MethodDeclaration amd = (MethodDeclaration) bd;
+                        String aSig = methodSig(anonName, amd.getNameAsString(), amd.getParameters());
+                        ensureMethod(aSig);
+                        addCall(methodSig, aSig);
+                        if (amd.getBody().isPresent()) {
+                            scanBody(amd.getBody().get(), aSig, anonName, fieldNames, amd.getParameters());
+                        }
+                    }
+                }
+            }
+            super.visit(oc, arg);
+        }
+
+        @Override
+        public void visit(MethodReferenceExpr mr, Void arg) {
+            String ref;
+            Expression scope = mr.getScope();
+            if (scope instanceof TypeExpr) {
+                ref = ((TypeExpr) scope).getType().asString() + "." + mr.getIdentifier();
+            } else if (scope instanceof NameExpr) {
+                ref = ((NameExpr) scope).getNameAsString() + "." + mr.getIdentifier();
+            } else if (scope instanceof ThisExpr) {
+                ref = className + "." + mr.getIdentifier();
+            } else {
+                ref = "?." + mr.getIdentifier();
+            }
+            addCall(methodSig, ref);
+            super.visit(mr, arg);
+        }
+
+        @Override
+        public void visit(AssignExpr ae, Void arg) {
+            Expression target = ae.getTarget();
+            if (target instanceof FieldAccessExpr) {
+                FieldAccessExpr fa = (FieldAccessExpr) target;
+                Expression scope = fa.getScope();
+                String field;
+                if (scope instanceof ThisExpr) {
+                    field = className + "." + fa.getNameAsString();
+                } else if (scope instanceof NameExpr) {
+                    field = ((NameExpr) scope).getNameAsString() + "." + fa.getNameAsString();
+                } else {
+                    field = "?." + fa.getNameAsString();
+                }
+                addWrite(methodSig, field);
+            } else if (target instanceof NameExpr) {
+                String name = ((NameExpr) target).getNameAsString();
+                if (fieldNames.contains(name) && !localVars.contains(name)) {
+                    addWrite(methodSig, className + "." + name);
+                }
+            }
+            ae.getValue().accept(this, arg);
+            super.visit(ae, arg);
+        }
+
+        @Override
+        public void visit(UnaryExpr ue, Void arg) {
+            if (ue.getOperator() == UnaryExpr.Operator.POSTFIX_INCREMENT
+                || ue.getOperator() == UnaryExpr.Operator.POSTFIX_DECREMENT
+                || ue.getOperator() == UnaryExpr.Operator.PREFIX_INCREMENT
+                || ue.getOperator() == UnaryExpr.Operator.PREFIX_DECREMENT) {
+                Expression ex = ue.getExpression();
+                if (ex instanceof FieldAccessExpr) {
+                    FieldAccessExpr fa = (FieldAccessExpr) ex;
+                    String field;
+                    if (fa.getScope() instanceof ThisExpr) {
+                        field = className + "." + fa.getNameAsString();
+                    } else if (fa.getScope() instanceof NameExpr) {
+                        field = ((NameExpr) fa.getScope()).getNameAsString() + "." + fa.getNameAsString();
+                    } else {
+                        field = "?." + fa.getNameAsString();
+                    }
+                    addWrite(methodSig, field);
+                } else if (ex instanceof NameExpr) {
+                    String name = ((NameExpr) ex).getNameAsString();
+                    if (fieldNames.contains(name) && !localVars.contains(name)) {
+                        addWrite(methodSig, className + "." + name);
+                    }
+                }
+            }
+            super.visit(ue, arg);
+        }
+
+        @Override
+        public void visit(FieldAccessExpr fa, Void arg) {
+            if (isWriteTarget(fa)) {
+                super.visit(fa, arg);
+                return;
+            }
+            Expression scope = fa.getScope();
+            String field;
+            if (scope instanceof ThisExpr) {
+                field = className + "." + fa.getNameAsString();
+            } else if (scope instanceof NameExpr) {
+                field = ((NameExpr) scope).getNameAsString() + "." + fa.getNameAsString();
+            } else {
+                field = null;
+            }
+            if (field != null && !fa.getNameAsString().equals("class")
+                    && !fa.getNameAsString().equals("length")) {
+                addRead(methodSig, field);
+            }
+            super.visit(fa, arg);
+        }
+
+        @Override
+        public void visit(NameExpr ne, Void arg) {
+            String name = ne.getNameAsString();
+            if (fieldNames.contains(name) && !localVars.contains(name)) {
+                if (!isWriteTarget(ne)) {
+                    addRead(methodSig, className + "." + name);
+                }
+            }
+            super.visit(ne, arg);
+        }
+
+        boolean isWriteTarget(Expression ex) {
+            if (!ex.getParentNode().isPresent()) return false;
+            Node parent = ex.getParentNode().get();
+            if (parent instanceof AssignExpr) {
+                return ((AssignExpr) parent).getTarget() == ex;
+            }
+            if (parent instanceof UnaryExpr) {
+                UnaryExpr ue = (UnaryExpr) parent;
+                return ue.getOperator() == UnaryExpr.Operator.POSTFIX_INCREMENT
+                    || ue.getOperator() == UnaryExpr.Operator.POSTFIX_DECREMENT
+                    || ue.getOperator() == UnaryExpr.Operator.PREFIX_INCREMENT
+                    || ue.getOperator() == UnaryExpr.Operator.PREFIX_DECREMENT;
+            }
+            return false;
+        }
+    }
+
+    // ── output ──────────────────────────────────────────────────────────
+
+    static void saveCsv(File path) throws IOException {
+        PrintWriter pw = new PrintWriter(new OutputStreamWriter(
+                new FileOutputStream(path), "UTF-8"));
+        try {
+            pw.println("type,from,to");
+            for (Map.Entry<String, Set<String>> e : calls.entrySet())
+                for (String to : e.getValue())
+                    pw.println("call," + csvEsc(e.getKey()) + "," + csvEsc(to));
+            for (Map.Entry<String, Set<String>> e : reads.entrySet())
+                for (String to : e.getValue())
+                    pw.println("read," + csvEsc(e.getKey()) + "," + csvEsc(to));
+            for (Map.Entry<String, Set<String>> e : writes.entrySet())
+                for (String to : e.getValue())
+                    pw.println("write," + csvEsc(e.getKey()) + "," + csvEsc(to));
+        } finally {
+            pw.close();
+        }
+    }
+
+    static String csvEsc(String s) {
+        if (s.contains(",") || s.contains("\"") || s.contains("\n"))
+            return "\"" + s.replace("\"", "\"\"") + "\"";
+        return s;
+    }
+
+    static void generateHtml(File output, String projectName) throws IOException {
+        String template = buildHtml(projectName);
+        String html = template
+            .replace("/*__CALLS__*/", "window.__CALLS=" + mapToJson(calls) + ";")
+            .replace("/*__CALLEDBY__*/", "window.__CALLEDBY=" + mapToJson(calledBy) + ";")
+            .replace("/*__READS__*/", "window.__READS=" + mapToJson(reads) + ";")
+            .replace("/*__WRITES__*/", "window.__WRITES=" + mapToJson(writes) + ";")
+            .replace("/*__FIELDS__*/", "window.__FIELDS=" + setToJson(fieldNodes) + ";")
+            .replace("/*__FILES__*/", "window.__FILES=" + listToJson(scannedFiles) + ";");
+        FileOutputStream fos = new FileOutputStream(output);
+        try { fos.write(html.getBytes("UTF-8")); } finally { fos.close(); }
+    }
+
+    static void openBrowser(File file) {
+        try {
+            String os = System.getProperty("os.name", "").toLowerCase();
+            String uri = file.toURI().toString();
+            ProcessBuilder pb;
+            if (os.contains("win")) pb = new ProcessBuilder("rundll32", "url.dll,FileProtocolHandler", uri);
+            else if (os.contains("mac")) pb = new ProcessBuilder("open", uri);
+            else pb = new ProcessBuilder("xdg-open", uri);
+            pb.start();
+            System.out.println("Opening browser...");
+        } catch (Exception e) {
+            System.out.println("Could not open browser. Open manually: " + file);
+        }
+    }
+
+    // ── JSON helpers ────────────────────────────────────────────────────
+
+    static String mapToJson(Map<String, Set<String>> map) {
+        StringBuilder sb = new StringBuilder("{");
+        boolean first = true;
+        for (Map.Entry<String, Set<String>> e : map.entrySet()) {
+            if (!first) sb.append(',');
+            first = false;
+            sb.append(jstr(e.getKey())).append(":[");
+            boolean f2 = true;
+            for (String v : e.getValue()) {
+                if (!f2) sb.append(',');
+                f2 = false;
+                sb.append(jstr(v));
+            }
+            sb.append(']');
+        }
+        sb.append('}');
+        return sb.toString();
+    }
+
+    static String setToJson(Set<String> set) {
+        StringBuilder sb = new StringBuilder("[");
+        boolean first = true;
+        for (String s : set) {
+            if (!first) sb.append(',');
+            first = false;
+            sb.append(jstr(s));
+        }
+        sb.append(']');
+        return sb.toString();
+    }
+
+    static String listToJson(List<String> list) {
+        StringBuilder sb = new StringBuilder("[");
+        for (int i = 0; i < list.size(); i++) {
+            if (i > 0) sb.append(',');
+            sb.append(jstr(list.get(i)));
+        }
+        sb.append(']');
+        return sb.toString();
+    }
+
+    static String jstr(String s) {
+        return "\"" + s.replace("\\", "\\\\").replace("\"", "\\\"")
+                       .replace("\n", "\\n").replace("\r", "\\r")
+                       .replace("\t", "\\t") + "\"";
+    }
+
+    static String hesc(String s) {
+        return s.replace("&", "&amp;").replace("<", "&lt;")
+                .replace(">", "&gt;").replace("\"", "&quot;");
+    }
+
+    // ── HTML builder ────────────────────────────────────────────────────
+
+    static String buildHtml(String projectName) {
+        StringBuilder h = new StringBuilder(1 << 16);
+        appendHead(h, projectName);
+        appendBody(h);
+        appendScript(h);
+        h.append("</body>\n</html>\n");
+        return h.toString();
+    }
+
+    static void appendDarkVars(StringBuilder h) {
+        h.append("--bg:#13161f;--bg-p:#1a1e2a;--bg-i:#232836;");
+        h.append("--tx:#e2e4ea;--ts:#9ba0b4;--tm:#636880;--ti:#0d1017;");
+        h.append("--ac:#4d8af7;--ad:rgba(77,138,247,.15);");
+        h.append("--oc:#3cc47f;--ic:#f06a4f;");
+        h.append("--rc:#6fcf97;--wc:#f2994a;");
+        h.append("--eg:rgba(77,138,247,.2);--eh:rgba(77,138,247,.65);");
+        h.append("--bd:rgba(255,255,255,.08);--bs:rgba(255,255,255,.14);");
+        h.append("--sh:rgba(0,0,0,.3);--gr:rgba(255,255,255,.03);");
+        h.append("--cb:#0f1219;--bb:rgba(77,138,247,.15);--bt:#6fa0ff;");
+        h.append("--st:rgba(255,255,255,.12);\n");
+    }
+
+    static void appendHead(StringBuilder h, String projectName) {
+        h.append("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n");
+        h.append("<meta charset=\"UTF-8\">\n");
+        h.append("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n");
+        h.append("<title>CallMapper AST &mdash; ").append(hesc(projectName)).append("</title>\n");
+        h.append("<style>\n");
+        h.append(":root{");
+        h.append("--bg:#f0ede8;--bg-p:#e8e4de;--bg-i:#fff;");
+        h.append("--tx:#1a1f2e;--ts:#5a5e6e;--tm:#8b8fa3;--ti:#fff;");
+        h.append("--ac:#3d7cf5;--ad:rgba(61,124,245,.12);");
+        h.append("--oc:#2ba86f;--ic:#e8573a;");
+        h.append("--rc:#27ae60;--wc:#e67e22;");
+        h.append("--eg:rgba(61,124,245,.25);--eh:rgba(61,124,245,.7);");
+        h.append("--bd:rgba(26,31,46,.1);--bs:rgba(26,31,46,.2);");
+        h.append("--sh:rgba(26,31,46,.08);--gr:rgba(26,31,46,.04);");
+        h.append("--cb:#f5f3ef;--bb:rgba(61,124,245,.1);--bt:#3d7cf5;");
+        h.append("--st:rgba(26,31,46,.15);");
+        h.append("--mo:'Cascadia Code','JetBrains Mono','Fira Code','SF Mono',Consolas,monospace;");
+        h.append("--sa:-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;");
+        h.append("}\n");
+        h.append("@media(prefers-color-scheme:dark){:root:not([data-theme=light]){");
+        appendDarkVars(h);
+        h.append("}}\n");
+        h.append(":root[data-theme=dark]{");
+        appendDarkVars(h);
+        h.append("}\n");
+        h.append("*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}\n");
+        h.append("html,body{height:100%;overflow:hidden}\n");
+        h.append("body{font-family:var(--sa);background:var(--bg);color:var(--tx);font-size:13px;line-height:1.5}\n");
+        h.append("::-webkit-scrollbar{width:6px;height:6px}\n");
+        h.append("::-webkit-scrollbar-thumb{background:var(--st);border-radius:3px}\n");
+        h.append("#a{display:grid;grid-template-columns:260px 1fr 280px;grid-template-rows:44px 1fr 28px;height:100vh}\n");
+        h.append("#a.dc{grid-template-columns:260px 1fr 0}\n");
+        h.append("#a.dc #dp{display:none}\n");
+        h.append("#tb{grid-column:1/-1;display:flex;align-items:center;gap:6px;padding:0 10px;background:var(--bg-p);border-bottom:1px solid var(--bd)}\n");
+        h.append(".lo{font-family:var(--mo);font-size:14px;font-weight:700;color:var(--ac);letter-spacing:-.5px;margin-right:6px;user-select:none}\n");
+        h.append(".lo span{color:var(--tm);font-weight:400}\n");
+        h.append(".tg{display:flex;align-items:center;gap:3px}\n");
+        h.append(".tp{width:1px;height:22px;background:var(--bs);margin:0 5px}\n");
+        h.append(".sp{flex:1}\n");
+        h.append(".b{display:inline-flex;align-items:center;justify-content:center;gap:4px;height:30px;padding:0 9px;");
+        h.append("border:1px solid var(--bd);border-radius:5px;background:var(--bg-i);color:var(--tx);");
+        h.append("font-family:var(--sa);font-size:11px;cursor:pointer;white-space:nowrap}\n");
+        h.append(".b:hover{border-color:var(--ac);background:var(--ad)}\n");
+        h.append(".b:focus-visible{outline:2px solid var(--ac);outline-offset:1px}\n");
+        h.append(".b.on{background:var(--ad);border-color:var(--ac)}\n");
+        h.append(".b svg{width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}\n");
+        h.append("#st{font-size:10px;color:var(--tm);font-family:var(--mo);font-variant-numeric:tabular-nums}\n");
+        h.append("#sb{grid-column:1;grid-row:2;display:flex;flex-direction:column;background:var(--bg-p);border-right:1px solid var(--bd);overflow:hidden}\n");
+        h.append(".ss{display:flex;flex-direction:column;overflow:hidden}\n");
+        h.append(".sf{flex:0 0 auto;max-height:30%}\n");
+        h.append(".sm{flex:1;min-height:0}\n");
+        h.append(".sh{display:flex;align-items:center;justify-content:space-between;padding:7px 10px;font-size:9px;font-weight:600;text-transform:uppercase;letter-spacing:.7px;color:var(--tm);border-bottom:1px solid var(--bd);user-select:none}\n");
+        h.append(".sh .c{font-family:var(--mo);font-size:9px;background:var(--bb);color:var(--bt);padding:1px 5px;border-radius:7px;font-weight:500}\n");
+        h.append("#sx{padding:6px 10px;border-bottom:1px solid var(--bd)}\n");
+        h.append("#si{width:100%;height:28px;padding:0 7px 0 26px;border:1px solid var(--bd);border-radius:5px;background:var(--bg-i);color:var(--tx);font-family:var(--mo);font-size:11px;outline:none}\n");
+        h.append("#si:focus{border-color:var(--ac)}\n");
+        h.append("#si::placeholder{color:var(--tm)}\n");
+        h.append(".sw{position:relative}\n");
+        h.append(".sw svg{position:absolute;left:7px;top:50%;transform:translateY(-50%);width:12px;height:12px;stroke:var(--tm);fill:none;stroke-width:2;pointer-events:none}\n");
+        h.append(".fl{overflow-y:auto;flex:1;padding:3px 0}\n");
+        h.append(".fi{display:flex;align-items:center;gap:5px;padding:3px 10px;font-family:var(--mo);font-size:10px;color:var(--ts);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n");
+        h.append(".ml{overflow-y:auto;flex:1;padding:3px 0}\n");
+        h.append(".mi{display:flex;align-items:center;gap:5px;padding:4px 10px;font-family:var(--mo);font-size:10px;color:var(--ts);cursor:pointer;border-left:2px solid transparent}\n");
+        h.append(".mi:hover{background:var(--ad)}\n");
+        h.append(".mi.sel{background:var(--ad);border-left-color:var(--ac);color:var(--tx)}\n");
+        h.append(".cd{width:7px;height:7px;border-radius:50%;flex-shrink:0}\n");
+        h.append(".mn{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n");
+        h.append("#cw{grid-column:2;grid-row:2;position:relative;overflow:hidden;background:var(--cb)}\n");
+        h.append("#gc{position:absolute;inset:0;width:100%;height:100%}\n");
+        h.append("#mm{position:absolute;bottom:10px;right:10px;width:150px;height:100px;background:var(--bg-p);border:1px solid var(--bd);border-radius:5px;box-shadow:0 2px 6px var(--sh)}\n");
+        h.append("#cc{position:absolute;bottom:10px;left:10px;display:flex;flex-direction:column;gap:2px}\n");
+        h.append("#cc button{width:30px;height:30px;display:flex;align-items:center;justify-content:center;border:1px solid var(--bd);border-radius:5px;background:var(--bg-p);color:var(--tx);cursor:pointer;box-shadow:0 1px 3px var(--sh)}\n");
+        h.append("#cc button:hover{background:var(--ad)}\n");
+        h.append("#cc button svg{width:14px;height:14px;stroke:currentColor;fill:none;stroke-width:2}\n");
+        h.append("#lg{position:absolute;top:10px;right:10px;background:var(--bg-p);border:1px solid var(--bd);border-radius:5px;padding:8px 12px;font-size:10px;box-shadow:0 2px 6px var(--sh);display:none}\n");
+        h.append("#lg.v{display:block}\n");
+        h.append("#lg h4{font-size:9px;text-transform:uppercase;letter-spacing:.5px;color:var(--tm);margin-bottom:5px}\n");
+        h.append(".lr{display:flex;align-items:center;gap:6px;margin-bottom:3px;color:var(--ts)}\n");
+        h.append(".lr .lw{width:10px;height:3px;border-radius:2px}\n");
+        h.append("#dp{grid-column:3;grid-row:2;display:flex;flex-direction:column;background:var(--bg-p);border-left:1px solid var(--bd);overflow:hidden}\n");
+        h.append(".ph{display:flex;align-items:center;justify-content:space-between;padding:8px 10px;border-bottom:1px solid var(--bd)}\n");
+        h.append(".ph h3{font-family:var(--mo);font-size:12px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}\n");
+        h.append(".xb{width:22px;height:22px;display:flex;align-items:center;justify-content:center;border:none;background:none;color:var(--tm);cursor:pointer;border-radius:3px}\n");
+        h.append(".xb:hover{background:var(--ad);color:var(--tx)}\n");
+        h.append("#dc{flex:1;overflow-y:auto;padding:10px}\n");
+        h.append(".dg{margin-bottom:14px}\n");
+        h.append(".dl{display:flex;align-items:center;gap:5px;font-size:9px;font-weight:600;text-transform:uppercase;letter-spacing:.5px;color:var(--tm);margin-bottom:5px}\n");
+        h.append(".dt{width:7px;height:7px;border-radius:50%}\n");
+        h.append(".dt.o{background:var(--oc)}\n");
+        h.append(".dt.i{background:var(--ic)}\n");
+        h.append(".dt.r{background:var(--rc)}\n");
+        h.append(".dt.w{background:var(--wc)}\n");
+        h.append(".di{padding:3px 7px;font-family:var(--mo);font-size:10px;color:var(--ts);border-radius:3px;cursor:pointer}\n");
+        h.append(".di:hover{background:var(--ad);color:var(--tx)}\n");
+        h.append(".de{padding:3px 7px;font-size:10px;color:var(--tm);font-style:italic}\n");
+        h.append("#br{grid-column:1/-1;grid-row:3;display:flex;align-items:center;gap:10px;padding:0 10px;background:var(--bg-p);border-top:1px solid var(--bd);font-size:10px;color:var(--tm);font-family:var(--mo);font-variant-numeric:tabular-nums}\n");
+        h.append(".sd{width:5px;height:5px;border-radius:50%;background:var(--oc)}\n");
+        h.append("#tt{position:fixed;padding:5px 8px;background:var(--tx);color:var(--bg);font-family:var(--mo);font-size:10px;border-radius:3px;pointer-events:none;z-index:40;display:none;box-shadow:0 2px 6px var(--sh);max-width:280px;word-break:break-all}\n");
+        h.append(".toast{position:fixed;bottom:40px;left:50%;transform:translateX(-50%) translateY(16px);padding:6px 14px;background:var(--tx);color:var(--bg);font-size:11px;border-radius:5px;box-shadow:0 3px 10px var(--sh);opacity:0;transition:opacity .3s,transform .3s;z-index:100;pointer-events:none}\n");
+        h.append(".toast.v{opacity:1;transform:translateX(-50%) translateY(0)}\n");
+        h.append(".mo{position:fixed;inset:0;background:rgba(0,0,0,.4);display:flex;align-items:center;justify-content:center;z-index:50}\n");
+        h.append(".md{background:var(--bg-p);border:1px solid var(--bd);border-radius:8px;box-shadow:0 6px 24px var(--sh);width:440px;max-height:70vh;overflow-y:auto;padding:16px}\n");
+        h.append(".md h2{font-size:14px;margin-bottom:8px}\n");
+        h.append(".md p,.md li{font-size:12px;color:var(--ts);line-height:1.7}\n");
+        h.append(".md ul{padding-left:18px;margin:6px 0}\n");
+        h.append(".md .cl{float:right;cursor:pointer;color:var(--tm);font-size:18px;line-height:1;border:none;background:none}\n");
+        h.append(".md .cl:hover{color:var(--tx)}\n");
+        h.append("@media(prefers-reduced-motion:reduce){*{transition-duration:0s!important}}\n");
+        h.append("</style>\n</head>\n");
+    }
+
+    static void appendBody(StringBuilder h) {
+        h.append("<body>\n<div id=\"a\" class=\"dc\">\n");
+        h.append("<div id=\"tb\">\n");
+        h.append("  <div class=\"lo\">CallMapper<span>.ast</span></div><div class=\"tp\"></div>\n");
+        h.append("  <div class=\"tg\">\n");
+        h.append("    <button class=\"b\" id=\"bla\" title=\"Re-layout\"><svg viewBox=\"0 0 24 24\"><polyline points=\"23 4 23 10 17 10\"/><path d=\"M20.49 15a9 9 0 11-2.12-9.36L23 10\"/></svg>Layout</button>\n");
+        h.append("    <button class=\"b\" id=\"bfi\" title=\"Fit to view\"><svg viewBox=\"0 0 24 24\"><path d=\"M8 3H5a2 2 0 00-2 2v3m18 0V5a2 2 0 00-2-2h-3m0 18h3a2 2 0 002-2v-3M3 16v3a2 2 0 002 2h3\"/></svg>Fit</button>\n");
+        h.append("    <button class=\"b\" id=\"bsf\" title=\"Toggle fields\"><svg viewBox=\"0 0 24 24\"><rect x=\"3\" y=\"3\" width=\"7\" height=\"7\"/><rect x=\"14\" y=\"3\" width=\"7\" height=\"7\"/><rect x=\"3\" y=\"14\" width=\"7\" height=\"7\"/><rect x=\"14\" y=\"14\" width=\"7\" height=\"7\"/></svg>Fields</button>\n");
+        h.append("    <button class=\"b\" id=\"blg\" title=\"Legend\"><svg viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"10\"/><line x1=\"12\" y1=\"16\" x2=\"12\" y2=\"12\"/><line x1=\"12\" y1=\"8\" x2=\"12.01\" y2=\"8\"/></svg></button>\n");
+        h.append("  </div>\n");
+        h.append("  <div class=\"sp\"></div><div id=\"st\"></div><div class=\"tp\"></div>\n");
+        h.append("  <div class=\"tg\">\n");
+        h.append("    <button class=\"b\" id=\"bcs\" title=\"Export CSV\"><svg viewBox=\"0 0 24 24\"><path d=\"M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4\"/><polyline points=\"7 10 12 15 17 10\"/><line x1=\"12\" y1=\"15\" x2=\"12\" y2=\"3\"/></svg>CSV</button>\n");
+        h.append("    <button class=\"b\" id=\"bin\" title=\"About\"><svg viewBox=\"0 0 24 24\"><circle cx=\"12\" cy=\"12\" r=\"10\"/><path d=\"M9.09 9a3 3 0 015.83 1c0 2-3 3-3 3\"/><line x1=\"12\" y1=\"17\" x2=\"12.01\" y2=\"17\"/></svg></button>\n");
+        h.append("    <button class=\"b\" id=\"bth\" title=\"Toggle theme\"><svg viewBox=\"0 0 24 24\"><path d=\"M21 12.79A9 9 0 1111.21 3 7 7 0 0021 12.79z\"/></svg></button>\n");
+        h.append("  </div>\n");
+        h.append("</div>\n");
+        h.append("<div id=\"sb\">\n");
+        h.append("  <div class=\"ss sf\">\n");
+        h.append("    <div class=\"sh\">Files <span class=\"c\" id=\"fc\">0</span></div>\n");
+        h.append("    <div class=\"fl\" id=\"fls\"></div>\n");
+        h.append("  </div>\n");
+        h.append("  <div class=\"ss sm\">\n");
+        h.append("    <div class=\"sh\">Methods <span class=\"c\" id=\"mc\">0</span></div>\n");
+        h.append("    <div id=\"sx\"><div class=\"sw\"><svg viewBox=\"0 0 24 24\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"11\" cy=\"11\" r=\"8\"/><line x1=\"21\" y1=\"21\" x2=\"16.65\" y2=\"16.65\"/></svg><input type=\"text\" id=\"si\" placeholder=\"Search methods...\" autocomplete=\"off\" spellcheck=\"false\"></div></div>\n");
+        h.append("    <div class=\"ml\" id=\"mls\"></div>\n");
+        h.append("  </div>\n");
+        h.append("</div>\n");
+        h.append("<div id=\"cw\">\n");
+        h.append("  <canvas id=\"gc\"></canvas>\n");
+        h.append("  <div id=\"lg\"><h4>Legend</h4>");
+        h.append("<div class=\"lr\"><span class=\"lw\" style=\"background:var(--oc)\"></span>Calls (outbound)</div>");
+        h.append("<div class=\"lr\"><span class=\"lw\" style=\"background:var(--ic)\"></span>Called by (inbound)</div>");
+        h.append("<div class=\"lr\"><span class=\"lw\" style=\"background:var(--rc)\"></span>Reads field</div>");
+        h.append("<div class=\"lr\"><span class=\"lw\" style=\"background:var(--wc)\"></span>Writes field</div></div>\n");
+        h.append("  <canvas id=\"mm\" width=\"150\" height=\"100\"></canvas>\n");
+        h.append("  <div id=\"cc\">\n");
+        h.append("    <button id=\"bzi\" title=\"Zoom in\"><svg viewBox=\"0 0 24 24\"><line x1=\"12\" y1=\"5\" x2=\"12\" y2=\"19\"/><line x1=\"5\" y1=\"12\" x2=\"19\" y2=\"12\"/></svg></button>\n");
+        h.append("    <button id=\"bzo\" title=\"Zoom out\"><svg viewBox=\"0 0 24 24\"><line x1=\"5\" y1=\"12\" x2=\"19\" y2=\"12\"/></svg></button>\n");
+        h.append("  </div>\n");
+        h.append("</div>\n");
+        h.append("<div id=\"dp\">\n");
+        h.append("  <div class=\"ph\"><h3 id=\"dn\">Method</h3><button class=\"xb\" id=\"dcl\" title=\"Close\"><svg width=\"12\" height=\"12\" viewBox=\"0 0 24 24\" stroke=\"currentColor\" fill=\"none\" stroke-width=\"2\"><line x1=\"18\" y1=\"6\" x2=\"6\" y2=\"18\"/><line x1=\"6\" y1=\"6\" x2=\"18\" y2=\"18\"/></svg></button></div>\n");
+        h.append("  <div id=\"dc\"></div>\n");
+        h.append("</div>\n");
+        h.append("<div id=\"br\"><span class=\"sd\"></span><span id=\"sx2\">Ready</span><div class=\"sp\"></div><span id=\"zl\">100%</span></div>\n");
+        h.append("</div>\n<div id=\"tt\"></div>\n");
+    }
+
+    static void appendScript(StringBuilder h) {
+        h.append("<script>\n");
+        h.append("/*__CALLS__*/\n/*__CALLEDBY__*/\n/*__READS__*/\n/*__WRITES__*/\n/*__FIELDS__*/\n/*__FILES__*/\n");
+        h.append("(function(){\n'use strict';\n");
+        h.append("var $=function(s){return document.querySelector(s)};\n");
+        h.append("var cv=$('#gc'),cx=cv.getContext('2d');\n");
+        h.append("var mc=$('#mm'),mx=mc.getContext('2d');\n");
+        h.append("var P=['#3d7cf5','#e8573a','#2ba86f','#b45ce6','#e6a520',");
+        h.append("'#20b2c4','#e0598b','#7c8f45','#c75a3a','#5a7ce6',");
+        h.append("'#45a394','#c44dbb','#8b7535','#3aafcf','#d44d6e'];\n");
+        h.append("var CM={},CI=0;\n");
+        h.append("function cc(c){if(!CM[c]){CM[c]=P[CI%P.length];CI++}return CM[c]}\n");
+        // build lookup maps
+        h.append("var cM={},bM={},rM={},wM={},fS={},k,k2,i;\n");
+        h.append("for(k in __CALLS){cM[k]={};for(i=0;i<__CALLS[k].length;i++)cM[k][__CALLS[k][i]]=1}\n");
+        h.append("for(k in __CALLEDBY){bM[k]={};for(i=0;i<__CALLEDBY[k].length;i++)bM[k][__CALLEDBY[k][i]]=1}\n");
+        h.append("for(k in __READS){rM[k]={};for(i=0;i<__READS[k].length;i++)rM[k][__READS[k][i]]=1}\n");
+        h.append("for(k in __WRITES){wM[k]={};for(i=0;i<__WRITES[k].length;i++)wM[k][__WRITES[k][i]]=1}\n");
+        h.append("for(i=0;i<__FIELDS.length;i++)fS[__FIELDS[i]]=1;\n");
+        h.append("function ks(o){var r=[];if(!o)return r;for(var x in o)if(o.hasOwnProperty(x))r.push(x);return r.sort()}\n");
+        h.append("function has(o,k){return o&&o.hasOwnProperty&&o.hasOwnProperty(k)}\n");
+        h.append("function sz(o){return ks(o).length}\n");
+        // state
+        h.append("var S={n:[],e:[],sel:null,hov:null,px:0,py:0,zm:1,dr:null,pn:false,tx:0,ty:0,sf:false};\n");
+        h.append("var dp={x:0,y:0},lm={x:0,y:0};\n");
+        // node class helper
+        h.append("function ncl(id){var d=id.indexOf('.');return d>0?id.substring(0,d):'?'}\n");
+        h.append("function isField(id){return has(fS,id)}\n");
+        // build graph
+        h.append("function build(){\n");
+        h.append("  var ns={};for(k in cM){ns[k]=1;for(k2 in cM[k])ns[k2]=1}\n");
+        h.append("  if(S.sf){for(k in rM)for(k2 in rM[k])ns[k2]=1;for(k in wM)for(k2 in wM[k])ns[k2]=1}\n");
+        h.append("  var ar=ks(ns),dpr=devicePixelRatio||1;\n");
+        h.append("  var cxx=cv.width/2/dpr,cyy=cv.height/2/dpr,nm={};\n");
+        h.append("  S.n=[];for(i=0;i<ar.length;i++){\n");
+        h.append("    var a=2*Math.PI*i/ar.length,r=Math.min(cxx,cyy)*0.6;\n");
+        h.append("    S.n.push({id:ar[i],cl:ncl(ar[i]),f:isField(ar[i]),x:cxx+r*Math.cos(a)+(Math.random()-.5)*40,");
+        h.append("y:cyy+r*Math.sin(a)+(Math.random()-.5)*40,vx:0,vy:0,r:6});\n");
+        h.append("    nm[ar[i]]=i;\n");
+        h.append("  }\n");
+        // edges: calls
+        h.append("  S.e=[];for(k in cM)for(k2 in cM[k]){\n");
+        h.append("    var si=nm[k],ti=nm[k2];\n");
+        h.append("    if(si!==undefined&&ti!==undefined&&si!==ti)S.e.push({s:si,t:ti,tp:'c'});\n");
+        h.append("  }\n");
+        // edges: field reads/writes
+        h.append("  if(S.sf){for(k in rM)for(k2 in rM[k]){\n");
+        h.append("    var si=nm[k],ti=nm[k2];\n");
+        h.append("    if(si!==undefined&&ti!==undefined&&si!==ti)S.e.push({s:si,t:ti,tp:'r'});\n");
+        h.append("  }\n");
+        h.append("  for(k in wM)for(k2 in wM[k]){\n");
+        h.append("    var si=nm[k],ti=nm[k2];\n");
+        h.append("    if(si!==undefined&&ti!==undefined&&si!==ti)S.e.push({s:si,t:ti,tp:'w'});\n");
+        h.append("  }}\n");
+        // prune orphan nodes — keep if it has any edge (visible or field)
+        h.append("  var hasEdge={};for(var ei=0;ei<S.e.length;ei++){hasEdge[S.n[S.e[ei].s].id]=1;hasEdge[S.n[S.e[ei].t].id]=1}\n");
+        h.append("  for(k in rM){hasEdge[k]=1;for(k2 in rM[k])hasEdge[k2]=1}\n");
+        h.append("  for(k in wM){hasEdge[k]=1;for(k2 in wM[k])hasEdge[k2]=1}\n");
+        h.append("  var kept=[],remap={};for(i=0;i<S.n.length;i++){if(has(hasEdge,S.n[i].id)){remap[i]=kept.length;kept.push(S.n[i])}}\n");
+        h.append("  var ke=[];for(var ei=0;ei<S.e.length;ei++){var ns2=remap[S.e[ei].s],nt2=remap[S.e[ei].t];if(ns2!==undefined&&nt2!==undefined)ke.push({s:ns2,t:nt2,tp:S.e[ei].tp})}\n");
+        h.append("  S.n=kept;S.e=ke;\n");
+        h.append("  updUI();startPh(1.0);\n");
+        h.append("}\n");
+
+        // physics
+        h.append("var PH={run:false,cool:1.0,tid:0};\n");
+        h.append("function startPh(cool){PH.cool=cool||PH.cool;if(!PH.run){PH.run=true;PH.tid=requestAnimationFrame(phTick)}}\n");
+        h.append("function phTick(){\n");
+        h.append("  var n=S.n,e=S.e,i,j,dx,dy,d2,d,f,maxV=0;\n");
+        h.append("  var cool=PH.cool,rep=2500*cool,rest=180,spr=0.004,damp=0.72,grav=0.003*cool;\n");
+        h.append("  var dpr=devicePixelRatio||1,ccx=cv.width/dpr/2,ccy=cv.height/dpr/2;\n");
+        h.append("  if(S.dr){S.dr.x+=(S.tx-S.dr.x)*0.4;S.dr.y+=(S.ty-S.dr.y)*0.4;S.dr.vx=0;S.dr.vy=0}\n");
+        h.append("  for(i=0;i<n.length;i++)for(j=i+1;j<n.length;j++){\n");
+        h.append("    dx=n[i].x-n[j].x;dy=n[i].y-n[j].y;d2=dx*dx+dy*dy;if(d2<4)d2=4;d=Math.sqrt(d2);\n");
+        h.append("    f=rep/d2;n[i].vx+=dx/d*f;n[i].vy+=dy/d*f;n[j].vx-=dx/d*f;n[j].vy-=dy/d*f;\n");
+        h.append("  }\n");
+        h.append("  for(j=0;j<e.length;j++){\n");
+        h.append("    var s=n[e[j].s],t=n[e[j].t];dx=t.x-s.x;dy=t.y-s.y;\n");
+        h.append("    d=Math.sqrt(dx*dx+dy*dy)||1;f=(d-rest)*spr;\n");
+        h.append("    s.vx+=dx/d*f;s.vy+=dy/d*f;t.vx-=dx/d*f;t.vy-=dy/d*f;\n");
+        h.append("  }\n");
+        h.append("  for(i=0;i<n.length;i++){\n");
+        h.append("    if(S.dr===n[i])continue;\n");
+        h.append("    n[i].vx+=(ccx-n[i].x)*grav;n[i].vy+=(ccy-n[i].y)*grav;\n");
+        h.append("    n[i].vx*=damp;n[i].vy*=damp;\n");
+        h.append("    n[i].x+=n[i].vx;n[i].y+=n[i].vy;\n");
+        h.append("    var v=Math.abs(n[i].vx)+Math.abs(n[i].vy);if(v>maxV)maxV=v;\n");
+        h.append("  }\n");
+        h.append("  PH.cool*=0.992;ren();\n");
+        h.append("  if(S.dr||maxV>0.15||PH.cool>0.01){PH.tid=requestAnimationFrame(phTick)}else{PH.run=false;PH.cool=0}\n");
+        h.append("}\n");
+
+        // render
+        h.append("function ren(){\n");
+        h.append("  var dpr=devicePixelRatio||1,w=cv.width/dpr,ht=cv.height/dpr;\n");
+        h.append("  cx.setTransform(dpr,0,0,dpr,0,0);cx.clearRect(0,0,w,ht);\n");
+        h.append("  cx.save();cx.translate(S.px,S.py);cx.scale(S.zm,S.zm);\n");
+        h.append("  var cs=getComputedStyle(document.documentElement);\n");
+        // grid
+        h.append("  var gs=40;cx.strokeStyle=cs.getPropertyValue('--gr').trim();cx.lineWidth=0.5/S.zm;\n");
+        h.append("  var gx=Math.floor(-S.px/S.zm/gs)*gs-gs,gy=Math.floor(-S.py/S.zm/gs)*gs-gs;\n");
+        h.append("  var gxe=gx+w/S.zm+gs*2,gye=gy+ht/S.zm+gs*2;\n");
+        h.append("  for(var x=gx;x<=gxe;x+=gs){cx.beginPath();cx.moveTo(x,gy);cx.lineTo(x,gye);cx.stroke()}\n");
+        h.append("  for(var y=gy;y<=gye;y+=gs){cx.beginPath();cx.moveTo(gx,y);cx.lineTo(gxe,y);cx.stroke()}\n");
+        // edges
+        h.append("  var ec=cs.getPropertyValue('--eg').trim(),ehi=cs.getPropertyValue('--eh').trim();\n");
+        h.append("  var occ=cs.getPropertyValue('--oc').trim(),icc=cs.getPropertyValue('--ic').trim();\n");
+        h.append("  var rcc=cs.getPropertyValue('--rc').trim(),wcc=cs.getPropertyValue('--wc').trim();\n");
+        h.append("  for(var ei=0;ei<S.e.length;ei++){\n");
+        h.append("    var ed=S.e[ei],es=S.n[ed.s],et=S.n[ed.t],col=ec,lw=1;\n");
+        h.append("    if(ed.tp==='r')col=rcc;else if(ed.tp==='w')col=wcc;\n");
+        h.append("    if(S.sel){if(es.id===S.sel){col=ed.tp==='r'?rcc:ed.tp==='w'?wcc:occ;lw=2}else if(et.id===S.sel){col=ed.tp==='r'?rcc:ed.tp==='w'?wcc:icc;lw=2}else{lw=0.3}}\n");
+        h.append("    else if(S.hov&&(es.id===S.hov||et.id===S.hov)){col=ehi;lw=1.5}\n");
+        // dashed for field edges
+        h.append("    cx.beginPath();\n");
+        h.append("    if(ed.tp!=='c')cx.setLineDash([4/S.zm,3/S.zm]);else cx.setLineDash([]);\n");
+        h.append("    cx.moveTo(es.x,es.y);cx.lineTo(et.x,et.y);cx.strokeStyle=col;cx.lineWidth=lw/S.zm;cx.stroke();cx.setLineDash([]);\n");
+        // arrow
+        h.append("    var an=Math.atan2(et.y-es.y,et.x-es.x),al=7/S.zm,amx=(es.x+et.x)/2,amy=(es.y+et.y)/2;\n");
+        h.append("    cx.beginPath();cx.moveTo(amx+al*Math.cos(an-.4),amy+al*Math.sin(an-.4));cx.lineTo(amx,amy);\n");
+        h.append("    cx.lineTo(amx+al*Math.cos(an+.4),amy+al*Math.sin(an+.4));cx.strokeStyle=col;cx.lineWidth=lw/S.zm;cx.stroke();\n");
+        h.append("  }\n");
+        // nodes
+        h.append("  var tc=cs.getPropertyValue('--tx').trim(),tmc=cs.getPropertyValue('--tm').trim();\n");
+        h.append("  for(var ni=0;ni<S.n.length;ni++){\n");
+        h.append("    var nd=S.n[ni],isSel=nd.id===S.sel,isH=nd.id===S.hov;\n");
+        h.append("    var isCn=S.sel&&(has(cM[S.sel],nd.id)||has(bM[S.sel],nd.id)||has(rM[S.sel],nd.id)||has(wM[S.sel],nd.id)||nd.id===S.sel);\n");
+        h.append("    var dim=S.sel&&!isCn,nr=nd.r/S.zm;\n");
+        h.append("    if(nd.f)nr*=0.7;\n");
+        h.append("    if(isSel)nr*=1.6;else if(isH)nr*=1.3;\n");
+        h.append("    var nc=cc(nd.cl);\n");
+        // draw shape: square for fields, circle for methods
+        h.append("    if(nd.f){cx.beginPath();cx.rect(nd.x-nr,nd.y-nr,nr*2,nr*2);cx.fillStyle=dim?(nc+'40'):nc;cx.fill();\n");
+        h.append("      if(isSel||isH){cx.strokeStyle=nc;cx.lineWidth=2/S.zm;cx.stroke()}}\n");
+        h.append("    else{cx.beginPath();cx.arc(nd.x,nd.y,nr,0,Math.PI*2);cx.fillStyle=dim?(nc+'40'):nc;cx.fill();\n");
+        h.append("      if(isSel||isH){cx.strokeStyle=nc;cx.lineWidth=2/S.zm;cx.stroke()}}\n");
+        // label
+        h.append("    if(S.zm>0.4||isSel||isH){\n");
+        h.append("      var lb;if(nd.id.indexOf('<init>')>=0){var ci=nd.id.indexOf('.');lb=ci>0?nd.id.substring(0,ci)+'()':'new()'}\n");
+        h.append("      else if(nd.id.indexOf('<clinit>')>=0){var ci=nd.id.indexOf('.');lb=ci>0?nd.id.substring(0,ci)+'.static':'static'}\n");
+        h.append("      else{lb=nd.id.indexOf('(')>0?nd.id.substring(nd.id.lastIndexOf('.')+1,nd.id.indexOf('(')):nd.id.indexOf('.')>0?nd.id.substring(nd.id.lastIndexOf('.')+1):nd.id}\n");
+        h.append("      var fs=Math.max(8,10/S.zm);\n");
+        h.append("      cx.font=(nd.f?'italic ':'')+'500 '+fs+'px '+cs.getPropertyValue('--mo').trim();\n");
+        h.append("      cx.fillStyle=dim?tmc:tc;cx.textAlign='center';cx.fillText(lb,nd.x,nd.y+nr+fs+2);\n");
+        h.append("    }\n");
+        h.append("  }\n");
+        h.append("  cx.restore();renMM();\n");
+        h.append("}\n");
+
+        // minimap
+        h.append("function renMM(){\n");
+        h.append("  var mw=150,mh=100;mx.clearRect(0,0,mw,mh);if(!S.n.length)return;\n");
+        h.append("  var x1=1e9,y1=1e9,x2=-1e9,y2=-1e9;\n");
+        h.append("  for(i=0;i<S.n.length;i++){var nd=S.n[i];if(nd.x<x1)x1=nd.x;if(nd.y<y1)y1=nd.y;if(nd.x>x2)x2=nd.x;if(nd.y>y2)y2=nd.y}\n");
+        h.append("  x1-=20;y1-=20;x2+=20;y2+=20;\n");
+        h.append("  var sc=Math.min(mw/(x2-x1||1),mh/(y2-y1||1));\n");
+        h.append("  var cs=getComputedStyle(document.documentElement);\n");
+        h.append("  mx.fillStyle=cs.getPropertyValue('--cb').trim();mx.fillRect(0,0,mw,mh);\n");
+        h.append("  for(i=0;i<S.n.length;i++){var nd=S.n[i];mx.beginPath();mx.arc((nd.x-x1)*sc,(nd.y-y1)*sc,1.5,0,Math.PI*2);mx.fillStyle=cc(nd.cl);mx.fill()}\n");
+        h.append("  var dpr=devicePixelRatio||1;mx.strokeStyle=cs.getPropertyValue('--ac').trim();mx.lineWidth=1;\n");
+        h.append("  mx.strokeRect((-S.px/S.zm-x1)*sc,(-S.py/S.zm-y1)*sc,(cv.width/dpr/S.zm)*sc,(cv.height/dpr/S.zm)*sc);\n");
+        h.append("}\n");
+
+        // resize
+        h.append("function rsz(){var dpr=devicePixelRatio||1,r=cv.parentElement.getBoundingClientRect();cv.width=r.width*dpr;cv.height=r.height*dpr;cv.style.width=r.width+'px';cv.style.height=r.height+'px';ren()}\n");
+        h.append("window.addEventListener('resize',rsz);\n");
+
+        // hit test
+        h.append("function hit(px,py){var wx=(px-S.px)/S.zm,wy=(py-S.py)/S.zm,best=null,bd=1e9;\n");
+        h.append("  for(var ni=0;ni<S.n.length;ni++){var nd=S.n[ni],dx=nd.x-wx,dy=nd.y-wy,d=Math.sqrt(dx*dx+dy*dy),hr=Math.max(nd.r/S.zm,12/S.zm);if(d<hr&&d<bd){best=nd;bd=d}}\n");
+        h.append("  return best}\n");
+
+        // mouse
+        h.append("var mdn=null;\n");
+        h.append("cv.addEventListener('mousedown',function(e){var r=cv.getBoundingClientRect(),px=e.clientX-r.left,py=e.clientY-r.top;mdn=hit(px,py);dp={x:e.clientX,y:e.clientY};lm={x:e.clientX,y:e.clientY};if(!mdn)S.pn=true});\n");
+        h.append("cv.addEventListener('mousemove',function(e){var r=cv.getBoundingClientRect(),px=e.clientX-r.left,py=e.clientY-r.top;\n");
+        h.append("  if(mdn&&!S.dr){var mdx=Math.abs(e.clientX-dp.x),mdy=Math.abs(e.clientY-dp.y);if(mdx>5||mdy>5){S.dr=mdn;S.tx=mdn.x;S.ty=mdn.y;PH.cool=0.3;startPh()}}\n");
+        h.append("  if(S.dr){S.tx=(px-S.px)/S.zm;S.ty=(py-S.py)/S.zm;if(!PH.run)startPh(0.3)}\n");
+        h.append("  else if(S.pn){S.px+=e.clientX-lm.x;S.py+=e.clientY-lm.y;lm={x:e.clientX,y:e.clientY};ren()}\n");
+        h.append("  else{var nd=hit(px,py),prev=S.hov;S.hov=nd?nd.id:null;if(prev!==S.hov)ren();\n");
+        h.append("    var tt=$('#tt');if(nd){tt.textContent=nd.id;tt.style.display='block';tt.style.left=(e.clientX+12)+'px';tt.style.top=(e.clientY-8)+'px';cv.style.cursor='pointer'}\n");
+        h.append("    else{tt.style.display='none';cv.style.cursor='grab'}}\n");
+        h.append("});\n");
+        h.append("cv.addEventListener('mouseup',function(e){var dx=Math.abs(e.clientX-dp.x),dy=Math.abs(e.clientY-dp.y);\n");
+        h.append("  if(dx<5&&dy<5){if(mdn)sel(mdn.id);else sel(null)}\n");
+        h.append("  S.dr=null;mdn=null;S.pn=false});\n");
+        h.append("cv.addEventListener('wheel',function(e){e.preventDefault();var r=cv.getBoundingClientRect(),px=e.clientX-r.left,py=e.clientY-r.top,oz=S.zm;\n");
+        h.append("  S.zm=Math.max(0.1,Math.min(5,S.zm*(e.deltaY>0?0.9:1.1)));S.px=px-(px-S.px)*(S.zm/oz);S.py=py-(py-S.py)*(S.zm/oz);\n");
+        h.append("  $('#zl').textContent=Math.round(S.zm*100)+'%';ren()},{passive:false});\n");
+        h.append("cv.addEventListener('mouseleave',function(){$('#tt').style.display='none';if(S.hov){S.hov=null;ren()}});\n");
+
+        // select
+        h.append("function sel(id){S.sel=id;ren();var items=document.querySelectorAll('.mi');for(i=0;i<items.length;i++)items[i].className=items[i].getAttribute('data-id')===id?'mi sel':'mi';\n");
+        h.append("  if(id){$('#a').className='';detail(id)}else{$('#a').className='dc'}setTimeout(rsz,20)}\n");
+        h.append("function esc(s){return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;')}\n");
+
+        // detail panel with field info
+        h.append("function detail(id){\n");
+        h.append("  $('#dn').textContent=id;\n");
+        h.append("  var oA=ks(cM[id]),iA=ks(bM[id]),rA=ks(rM[id]),wA=ks(wM[id]);\n");
+        h.append("  var htm='<div class=\"dg\"><div class=\"dl\"><span class=\"dt o\"></span>Calls ('+oA.length+')</div>';\n");
+        h.append("  if(!oA.length)htm+='<div class=\"de\">No outbound calls</div>';\n");
+        h.append("  else for(var j=0;j<oA.length;j++)htm+='<div class=\"di\" data-j=\"'+esc(oA[j])+'\">'+esc(oA[j])+'</div>';\n");
+        h.append("  htm+='</div><div class=\"dg\"><div class=\"dl\"><span class=\"dt i\"></span>Called by ('+iA.length+')</div>';\n");
+        h.append("  if(!iA.length)htm+='<div class=\"de\">Entry point or unresolved</div>';\n");
+        h.append("  else for(var j=0;j<iA.length;j++)htm+='<div class=\"di\" data-j=\"'+esc(iA[j])+'\">'+esc(iA[j])+'</div>';\n");
+        h.append("  htm+='</div><div class=\"dg\"><div class=\"dl\"><span class=\"dt r\"></span>Reads fields ('+rA.length+')</div>';\n");
+        h.append("  if(!rA.length)htm+='<div class=\"de\">No field reads detected</div>';\n");
+        h.append("  else for(var j=0;j<rA.length;j++)htm+='<div class=\"di\" data-j=\"'+esc(rA[j])+'\">'+esc(rA[j])+'</div>';\n");
+        h.append("  htm+='</div><div class=\"dg\"><div class=\"dl\"><span class=\"dt w\"></span>Writes fields ('+wA.length+')</div>';\n");
+        h.append("  if(!wA.length)htm+='<div class=\"de\">No field writes detected</div>';\n");
+        h.append("  else for(var j=0;j<wA.length;j++)htm+='<div class=\"di\" data-j=\"'+esc(wA[j])+'\">'+esc(wA[j])+'</div>';\n");
+        h.append("  htm+='</div>';$('#dc').innerHTML=htm;\n");
+        h.append("  var ds=document.querySelectorAll('.di');\n");
+        h.append("  for(var j=0;j<ds.length;j++)ds[j].addEventListener('click',function(){var t=this.getAttribute('data-j');for(var ni=0;ni<S.n.length;ni++){if(S.n[ni].id===t){panTo(S.n[ni]);sel(t);break}}});\n");
+        h.append("}\n");
+        h.append("function panTo(nd){var dpr=devicePixelRatio||1;S.px=cv.width/dpr/2-nd.x*S.zm;S.py=cv.height/dpr/2-nd.y*S.zm;ren()}\n");
+
+        // UI updates
+        h.append("function updUI(){\n");
+        h.append("  var fl=$('#fls');fl.innerHTML='';\n");
+        h.append("  for(i=0;i<__FILES.length;i++){var d=document.createElement('div');d.className='fi';d.textContent=__FILES[i];fl.appendChild(d)}\n");
+        h.append("  $('#fc').textContent=__FILES.length;\n");
+        h.append("  updML();\n");
+        h.append("  var fc=0;for(k in fS)fc++;\n");
+        h.append("  $('#st').textContent=sz(cM)+' methods / '+fc+' fields / '+CI+' classes';\n");
+        h.append("}\n");
+        h.append("function updML(f){\n");
+        h.append("  var ls=$('#mls');ls.innerHTML='';var fl=(f||'').toLowerCase(),sr=ks(cM),sh=0;\n");
+        h.append("  for(var mi=0;mi<sr.length;mi++){\n");
+        h.append("    var m=sr[mi];if(fl&&m.toLowerCase().indexOf(fl)<0)continue;\n");
+        h.append("    var el=document.createElement('div');el.className='mi'+(m===S.sel?' sel':'');el.setAttribute('data-id',m);\n");
+        h.append("    el.innerHTML='<span class=\"cd\" style=\"background:'+cc(ncl(m))+'\"></span><span class=\"mn\" title=\"'+esc(m)+'\">'+esc(m)+'</span>';\n");
+        h.append("    el.addEventListener('click',(function(mm){return function(){for(var ni=0;ni<S.n.length;ni++){if(S.n[ni].id===mm){panTo(S.n[ni]);break}}sel(mm)}})(m));\n");
+        h.append("    ls.appendChild(el);sh++;\n");
+        h.append("  }\n");
+        h.append("  $('#mc').textContent=sh;\n");
+        h.append("}\n");
+
+        // fit
+        h.append("function fitV(){\n");
+        h.append("  if(!S.n.length)return;\n");
+        h.append("  var x1=1e9,y1=1e9,x2=-1e9,y2=-1e9;\n");
+        h.append("  for(i=0;i<S.n.length;i++){var nd=S.n[i];if(nd.x<x1)x1=nd.x;if(nd.y<y1)y1=nd.y;if(nd.x>x2)x2=nd.x;if(nd.y>y2)y2=nd.y}\n");
+        h.append("  var dpr=devicePixelRatio||1,cw=cv.width/dpr,ch=cv.height/dpr,pd=50;\n");
+        h.append("  S.zm=Math.min((cw-pd*2)/((x2-x1)||1),(ch-pd*2)/((y2-y1)||1),2);\n");
+        h.append("  S.px=cw/2-((x1+x2)/2)*S.zm;S.py=ch/2-((y1+y2)/2)*S.zm;\n");
+        h.append("  $('#zl').textContent=Math.round(S.zm*100)+'%';ren();\n");
+        h.append("}\n");
+
+        // toolbar
+        h.append("$('#bla').addEventListener('click',function(){if(!S.n.length)return;var dpr=devicePixelRatio||1,cxx=cv.width/2/dpr,cyy=cv.height/2/dpr;\n");
+        h.append("  for(i=0;i<S.n.length;i++){var a=2*Math.PI*i/S.n.length,r=Math.min(cxx,cyy)*0.5;S.n[i].x=cxx+r*Math.cos(a)+(Math.random()-.5)*30;S.n[i].y=cyy+r*Math.sin(a)+(Math.random()-.5)*30;S.n[i].vx=0;S.n[i].vy=0}\n");
+        h.append("  PH.run=false;cancelAnimationFrame(PH.tid);startPh(1.0)});\n");
+        h.append("$('#bfi').addEventListener('click',fitV);\n");
+        h.append("$('#blg').addEventListener('click',function(){var l=$('#lg');l.className=l.className.indexOf('v')>=0?'':'v'});\n");
+        // fields toggle
+        h.append("$('#bsf').addEventListener('click',function(){S.sf=!S.sf;this.className=S.sf?'b on':'b';build()});\n");
+        // zoom
+        h.append("function zmAt(f){var dpr=devicePixelRatio||1,cxx=cv.width/dpr/2,cyy=cv.height/dpr/2,oz=S.zm;S.zm=Math.max(0.1,Math.min(5,S.zm*f));S.px=cxx-(cxx-S.px)*(S.zm/oz);S.py=cyy-(cyy-S.py)*(S.zm/oz);$('#zl').textContent=Math.round(S.zm*100)+'%';ren()}\n");
+        h.append("$('#bzi').addEventListener('click',function(){zmAt(1.3)});\n");
+        h.append("$('#bzo').addEventListener('click',function(){zmAt(0.7)});\n");
+        // CSV export
+        h.append("$('#bcs').addEventListener('click',function(){if(!ks(cM).length){toast('Nothing to export');return}\n");
+        h.append("  var csv='type,from,to\\n';for(k in cM)for(k2 in cM[k])csv+='call,'+k+','+k2+'\\n';\n");
+        h.append("  for(k in rM)for(k2 in rM[k])csv+='read,'+k+','+k2+'\\n';\n");
+        h.append("  for(k in wM)for(k2 in wM[k])csv+='write,'+k+','+k2+'\\n';\n");
+        h.append("  var b=new Blob([csv],{type:'text/csv'}),a=document.createElement('a');a.href=URL.createObjectURL(b);a.download='callmap.csv';a.click();URL.revokeObjectURL(a.href);toast('CSV exported')});\n");
+        // theme
+        h.append("$('#bth').addEventListener('click',function(){var r=document.documentElement,c=r.getAttribute('data-theme');\n");
+        h.append("  if(c==='dark')r.setAttribute('data-theme','light');else if(c==='light')r.setAttribute('data-theme','dark');\n");
+        h.append("  else{var dk=window.matchMedia&&window.matchMedia('(prefers-color-scheme:dark)').matches;r.setAttribute('data-theme',dk?'light':'dark')}\n");
+        h.append("  setTimeout(ren,50)});\n");
+        // info modal
+        h.append("$('#bin').addEventListener('click',function(){\n");
+        h.append("  var ov=document.createElement('div');ov.className='mo';\n");
+        h.append("  ov.innerHTML='<div class=\"md\"><button class=\"cl\">&times;</button>'\n");
+        h.append("    +'<h2>CallMapper <span style=\"color:var(--oc)\">(AST mode)</span></h2>'\n");
+        h.append("    +'<p>AST-based Java call-graph visualizer powered by JavaParser.</p>'\n");
+        h.append("    +'<h2 style=\"margin-top:10px;font-size:13px\">Features</h2><ul>'\n");
+        h.append("    +'<li>Overloaded methods distinguished by parameter types</li>'\n");
+        h.append("    +'<li>Field <b>read vs write</b> detection (assignment vs reference)</li>'\n");
+        h.append("    +'<li>Lambdas &amp; anonymous classes handled structurally</li>'\n");
+        h.append("    +'<li>No false positives from comments or string literals</li>'\n");
+        h.append("    +'</ul>'\n");
+        h.append("    +'<h2 style=\"margin-top:10px;font-size:13px\">Limitation</h2><ul>'\n");
+        h.append("    +'<li>Cross-file type resolution not available &mdash; <code>obj.method()</code> uses the variable name, not the resolved type.</li>'\n");
+        h.append("    +'</ul></div>';\n");
+        h.append("  document.body.appendChild(ov);\n");
+        h.append("  ov.querySelector('.cl').addEventListener('click',function(){ov.parentNode.removeChild(ov)});\n");
+        h.append("  ov.addEventListener('click',function(e){if(e.target===ov)ov.parentNode.removeChild(ov)});\n");
+        h.append("});\n");
+        // close detail
+        h.append("$('#dcl').addEventListener('click',function(){sel(null)});\n");
+        h.append("$('#si').addEventListener('input',function(){updML(this.value)});\n");
+        // keyboard
+        h.append("document.addEventListener('keydown',function(e){\n");
+        h.append("  if(e.key==='Escape'){sel(null);var mo=document.querySelector('.mo');if(mo)mo.parentNode.removeChild(mo)}\n");
+        h.append("  if(e.key==='/'&&document.activeElement!==$('#si')){e.preventDefault();$('#si').focus()}\n");
+        h.append("});\n");
+        // toast
+        h.append("function toast(m){var el=document.querySelector('.toast');if(!el){el=document.createElement('div');el.className='toast';document.body.appendChild(el)}el.textContent=m;el.className='toast v';clearTimeout(el._t);el._t=setTimeout(function(){el.className='toast'},2500)}\n");
+        // init
+        h.append("rsz();build();setTimeout(fitV,2000);\n");
+        h.append("})();\n</script>\n");
+    }
+}
