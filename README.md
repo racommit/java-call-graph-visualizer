@@ -14,6 +14,9 @@ JQDIY addresses this challenge by analyzing Java source code and transforming it
 
 Instead of manually tracing method calls across multiple files, developers can explore the application's structure visually, inspect individual methods, and identify dependencies through an interactive interface.
 
+![Preview](assets/preview.png)
+
+
 ## Features
 
 ### Java Source Code Analysis
